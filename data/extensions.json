@@ -1,0 +1,12 @@
+{
+    "core": {
+        "FrontNavigation": {
+            "CustomerPortal": "IPS\\stripe\\extensions\\core\\FrontNavigation\\CustomerPortal"
+        }
+    },
+    "nexus": {
+        "Gateway": {
+            "StripeHostedCheckout": "IPS\\stripe\\extensions\\nexus\\Gateway\\StripeHostedCheckout"
+        }
+    }
+}
