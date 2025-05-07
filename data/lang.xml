@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language>
+ <app key="stripe" version="10008">
+  <word key="__app_stripe" js="0">Stripe Hosted Checkout</word>
+  <word key="gateway__StripeHostedCheckout" js="0">Stripe Hosted Checkout</word>
+  <word key="stripehostedcheckout_secret_key" js="0">Secret Key</word>
+  <word key="stripehostedcheckout_publishable_key" js="0">Publishable Key</word>
+  <word key="stripehostedcheckout_webhook_secret" js="0">Webhook Secret</word>
+  <word key="stripehostedcheckout_billing_portal" js="0">Billing Portal</word>
+  <word key="stripehostedcheckout_payment_method" js="0">Payment Method</word>
+  <word key="stripehostedcheckout_no_payment_methods_form" js="0">Payment Method</word>
+  <word key="stripehostedcheckout_no_payment_methods" js="0">No payment methods found.</word>
+ </app>
+</language>

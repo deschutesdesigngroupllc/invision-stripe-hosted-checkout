@@ -1,6 +1,9 @@
 <?php
 
 use Illuminate\Http\Request;
+use IPS\core\AdminNotification;
+use IPS\Db;
+use IPS\nexus\Invoice;
 use IPS\nexus\Transaction;
 use IPS\Output;
 use IPS\Session\Front;
@@ -14,15 +17,18 @@ Front::i();
 
 class WebhookHandler
 {
+    protected ?Transaction $transaction = null;
+
     public function __construct(protected Request $request)
     {
         $this->authenticateRequest();
+        $this->findTransaction();
     }
 
     /**
      * @throws Exception
      */
-    public function handle(): string
+    public function handle(): void
     {
         $event = $this->request->json('type');
 
@@ -30,17 +36,89 @@ class WebhookHandler
             'customer.updated' => $this->customerUpdated(),
             'customer.deleted' => $this->customerDeleted(),
             'payment_method.attached' => $this->paymentMethodAttached(),
-            'payment_intent.created' => $this->paymentIntentCreated(),
-            'payment_intent.succeeded' => $this->paymentIntentSucceeded(),
+            'charge.succeeded' => $this->chargeSucceeded(),
+            'charge.failed' => $this->chargeFailed(),
+            'charge.refunded' => $this->chargeRefunded(),
+            'charge.dispute.created' => $this->chargeDisputeCreated(),
+            'charge.dispute.closed' => $this->chargeDisputeClosed(),
             default => null
         };
-
-        return 'Webhook event handled successfully.';
     }
 
-    /**
-     * @throws Exception
-     */
+    private function findTransaction(): void
+    {
+        if (blank($this->transaction) && filled($metaTransactionId = $this->request->json('data.object.metadata.Transaction ID'))) {
+            try {
+                $this->transaction = Transaction::load($metaTransactionId);
+            } catch (OutOfRangeException $e) {
+            }
+        }
+
+        if (blank($this->transaction) && filled($paymentIntentId = $this->request->json('data.object.payment_intent'))) {
+            try {
+                $this->transaction = Transaction::constructFromData(Db::i()->select('*', 'nexus_transactions', ['t_gw_id=?', $paymentIntentId])->first());
+            } catch (UnderflowException $e) {
+            }
+        }
+    }
+
+    protected function chargeDisputeCreated(): void
+    {
+        if (blank($this->transaction)) {
+            return;
+        }
+
+        $extra = $this->transaction->extra ?? [];
+        $extra['history'][] = [
+            's' => Transaction::STATUS_DISPUTED,
+            'on' => $this->request->json('data.object.created'),
+            'ref' => $this->request->json('data.object.id'),
+        ];
+
+        $this->transaction->extra = $extra;
+        $this->transaction->status = Transaction::STATUS_DISPUTED;
+        $this->transaction->save();
+
+        $this->transaction->invoice->markUnpaid(Invoice::STATUS_CANCELED);
+
+        AdminNotification::send('nexus', 'Transaction', Transaction::STATUS_DISPUTED, true, $this->transaction);
+    }
+
+    protected function chargeDisputeClosed(): void
+    {
+        if (blank($this->transaction)) {
+            return;
+        }
+
+        $status = $this->request->json('data.object.status');
+
+        if ($status === 'lost') {
+            $extra = $this->transaction->extra ?? [];
+            $extra['history'][] = [
+                's' => Transaction::STATUS_REFUNDED,
+                'on' => $this->request->json('data.object.created'),
+                'ref' => $this->request->json('data.object.id'),
+            ];
+
+            $this->transaction->extra = $extra;
+            $this->transaction->status = Transaction::STATUS_REFUNDED;
+            $this->transaction->save();
+        }
+
+        if (in_array($status, ['won', 'warning_closed'])) {
+            $extra = $this->transaction->extra ?? [];
+            $extra['history'][] = [
+                's' => Transaction::STATUS_PAID,
+                'on' => $this->request->json('data.object.created'),
+                'ref' => $this->request->json('data.object.id'),
+            ];
+
+            $this->transaction->extra = $extra;
+            $this->transaction->status = Transaction::STATUS_PAID;
+            $this->transaction->save();
+        }
+    }
+
     protected function customerUpdated(): void
     {
         $customerId = $this->request->json('data.object.id');
@@ -51,15 +129,22 @@ class WebhookHandler
 
         try {
             $customer = Customer::load($customerId, 'stripe_id');
-            $customer->updateDefaultPaymentMethod();
         } catch (OutOfRangeException $e) {
-            throw new Exception('Customer not found.');
+            $customer = new Customer;
+            $customer->stripe_id = $customerId;
+            $customer->save();
+        }
+
+        if (blank($customer)) {
+            return;
+        }
+
+        try {
+            $customer->updateDefaultPaymentMethod();
+        } catch (Exception $ex) {
         }
     }
 
-    /**
-     * @throws Exception
-     */
     protected function customerDeleted(): void
     {
         $customerId = $this->request->json('data.object.customer');
@@ -72,13 +157,9 @@ class WebhookHandler
             $customer = Customer::load($customerId, 'stripe_id');
             $customer->delete();
         } catch (OutOfRangeException $e) {
-            throw new Exception('Customer not found.');
         }
     }
 
-    /**
-     * @throws Exception
-     */
     protected function paymentMethodAttached(): void
     {
         $customerId = $this->request->json('data.object.customer');
@@ -89,50 +170,78 @@ class WebhookHandler
 
         try {
             $customer = Customer::load($customerId, 'stripe_id');
+        } catch (OutOfRangeException $e) {
+            $customer = new Customer;
+            $customer->stripe_id = $customerId;
+            $customer->save();
+        }
+
+        if (blank($customer)) {
+            return;
+        }
+
+        try {
             $customer->updateDefaultPaymentMethod();
-        } catch (OutOfRangeException $e) {
-            throw new Exception('Customer not found.');
+        } catch (Exception $ex) {
         }
     }
 
-    /**
-     * @throws Exception
-     */
-    protected function paymentIntentCreated(): void
+    protected function chargeFailed(): void
     {
-        $transactionId = $this->request->json('data.object.metadata.Transaction ID');
-
-        if (blank($transactionId)) {
+        if (blank($this->transaction)) {
             return;
         }
 
-        try {
-            $transaction = Transaction::load($transactionId);
-            $transaction->gw_id = $this->request->json('data.object.id');
-            $transaction->save();
-        } catch (OutOfRangeException $e) {
-            throw new Exception('Transaction not found.');
-        }
+        $this->transaction->gw_id = $this->request->json('data.object.payment_intent');
+        $this->transaction->status = Transaction::STATUS_REFUSED;
+        $this->transaction->save();
+        $this->transaction->sendNotification();
     }
 
-    /**
-     * @throws Exception
-     */
-    protected function paymentIntentSucceeded(): void
+    protected function chargeRefunded(): void
     {
-        $transactionId = $this->request->json('data.object.metadata.Transaction ID');
-
-        if (blank($transactionId)) {
+        if (blank($this->transaction)) {
             return;
         }
 
-        try {
-            $transaction = Transaction::load($transactionId);
-            $transaction->approve();
-            $transaction->sendNotification();
-        } catch (OutOfRangeException $e) {
-            throw new Exception('Transaction not found.');
+        $amountCaptured = $this->request->json('data.object.amount_captured');
+        $amountRefunded = $this->request->json('data.object.amount_refunded');
+
+        $this->transaction->gw_id = $this->request->json('data.object.payment_intent');
+
+        $extra = $this->transaction->extra ?? [];
+        if (! in_array($this->transaction->status, [Transaction::STATUS_REFUNDED, Transaction::STATUS_PART_REFUNDED])) {
+            $this->transaction->status = match (true) {
+                $amountCaptured === $amountRefunded => Transaction::STATUS_REFUNDED,
+                default => Transaction::STATUS_PART_REFUNDED,
+            };
+
+            $extra['history'][] = [
+                's' => $this->transaction->status,
+                'to' => 'gateway',
+            ];
         }
+
+        if ($this->transaction->invoice->status === Invoice::STATUS_PAID) {
+            $this->transaction->invoice->status = Invoice::STATUS_CANCELED;
+            $this->transaction->invoice->save();
+        }
+
+        $this->transaction->extra = $extra;
+        $this->transaction->save();
+
+        $this->transaction->sendNotification();
+    }
+
+    protected function chargeSucceeded(): void
+    {
+        if (blank($this->transaction)) {
+            return;
+        }
+
+        $this->transaction->gw_id = $this->request->json('data.object.payment_intent');
+        $this->transaction->approve();
+        $this->transaction->sendNotification();
     }
 
     protected function authenticateRequest(): void
@@ -144,7 +253,7 @@ class WebhookHandler
             ], 405);
         }
 
-        if (IN_DEV) {
+        if (\IPS\IN_DEV) {
             return;
         }
 
@@ -172,10 +281,10 @@ $handler = new WebhookHandler(
 );
 
 try {
-    $response = $handler->handle();
+    $handler->handle();
     Output::i()->json([
         'status' => 'Success',
-        'message' => $response,
+        'message' => 'Webhook handled successfully.',
     ]);
 } catch (Exception $e) {
     Output::i()->json([

@@ -15,10 +15,10 @@ use IPS\nexus\Customer\CreditCard;
 use IPS\nexus\Gateway;
 use IPS\nexus\Invoice;
 use IPS\nexus\Money;
-use IPS\nexus\tasks\generateRenewalInvoices;
 use IPS\nexus\Transaction;
 use IPS\Request;
 use IPS\stripe\Customer as StripeCustomer;
+use IPS\stripe\Gateway as BaseGateway;
 use IPS\stripe\Stripe;
 use LogicException;
 use Stripe\Checkout\Session;
@@ -47,8 +47,11 @@ class StripeHostedCheckout extends Gateway
         'customer.updated',
         'customer.deleted',
         'payment_method.attached',
-        'payment_intent.created',
-        'payment_intent.succeeded',
+        'charge.succeeded',
+        'charge.failed',
+        'charge.refunded',
+        'charge.dispute.created',
+        'charge.dispute.closed',
     ];
 
     /**
@@ -70,25 +73,45 @@ class StripeHostedCheckout extends Gateway
             'Transaction ID' => $transaction->id,
         ];
 
-        $payload = [
-            'line_items' => [
-                Stripe::mapInvoiceToStripeLineItems($transaction->invoice),
-            ],
-            'metadata' => $metadata,
-            'payment_intent_data' => [
+        $amount = $transaction->invoice->amountToPay();
+
+        try {
+            $session = Stripe::factory($this)->checkout->sessions->create([
+                'line_items' => [
+                    [
+                        'quantity' => 1,
+                        'price_data' => [
+                            'currency' => $amount->currency,
+                            'unit_amount' => BaseGateway::amountToCents($amount),
+                            'product_data' => [
+                                'name' => $transaction->invoice->title ?? 'Invoice #'.$transaction->invoice->id,
+                            ],
+                        ],
+                    ],
+                ],
+                'billing_address_collection' => Session::BILLING_ADDRESS_COLLECTION_REQUIRED,
+                'phone_number_collection' => [
+                    'enabled' => true,
+                ],
+                'customer_update' => [
+                    'address' => 'auto',
+                ],
                 'metadata' => $metadata,
-                'setup_future_usage' => PaymentIntent::SETUP_FUTURE_USAGE_OFF_SESSION,
-            ],
-            'mode' => Session::MODE_PAYMENT,
-            'customer' => $customer->stripe_id,
-            'success_url' => $transaction->invoice->checkoutUrl()->__toString(),
-            'cancel_url' => $transaction->invoice->checkoutUrl()->__toString(),
-        ];
+                'payment_intent_data' => [
+                    'metadata' => $metadata,
+                    'setup_future_usage' => PaymentIntent::SETUP_FUTURE_USAGE_OFF_SESSION,
+                ],
+                'mode' => Session::MODE_PAYMENT,
+                'customer' => $customer->stripe_id,
+                'success_url' => $transaction->invoice->checkoutUrl()->__toString(),
+                'cancel_url' => $transaction->invoice->checkoutUrl()->__toString(),
+            ]);
 
-        $session = Stripe::factory($this)->checkout->sessions->create($payload);
-
-        header('Location: '.$session->url);
-        exit;
+            header('Location: '.$session->url);
+            exit;
+        } catch (Exception $e) {
+            throw new LogicException($e->getMessage());
+        }
     }
 
     /**
@@ -116,7 +139,7 @@ class StripeHostedCheckout extends Gateway
             ?? Collection::wrap($customer->paymentMethods()->data)->first();
 
         if (blank($paymentMethod)) {
-            throw new LogicException('No payment method found for the customer.');
+            return null;
         }
 
         if ($paymentMethod instanceof PaymentMethod) {
@@ -125,6 +148,8 @@ class StripeHostedCheckout extends Gateway
 
         $transaction->status = Transaction::STATUS_PENDING;
         $transaction->save();
+
+        $maxMind?->setTransactionType('creditcard');
 
         $metadata = [
             'Invoice ID' => $transaction->invoice->id,
@@ -135,38 +160,27 @@ class StripeHostedCheckout extends Gateway
             'Transaction ID' => $transaction->id,
         ];
 
-        $paymentIntent = Stripe::factory($this)->paymentIntents->create([
-            'payment_method' => $paymentMethod,
-            'amount' => Stripe::amountToCents($transaction->invoice->amountToPay()->amount),
-            'currency' => $transaction->invoice->currency,
-            'customer' => $customer->stripe_id,
-            'metadata' => $metadata,
-            'confirm' => false,
-            'automatic_payment_methods' => [
-                'allow_redirects' => 'never',
-                'enabled' => true,
-            ],
-        ]);
+        try {
+            $paymentIntent = Stripe::factory($this)->paymentIntents->create([
+                'payment_method' => $paymentMethod,
+                'amount' => BaseGateway::amountToCents($transaction->invoice->amountToPay()),
+                'currency' => $transaction->invoice->currency,
+                'customer' => $customer->stripe_id,
+                'metadata' => $metadata,
+                'confirm' => true,
+                'automatic_payment_methods' => [
+                    'allow_redirects' => 'never',
+                    'enabled' => true,
+                ],
+            ]);
 
-        $transaction->gw_id = $paymentIntent->id;
-        $transaction->save();
-
-        if ($paymentIntent->status === PaymentIntent::STATUS_REQUIRES_CONFIRMATION) {
-            $paymentIntent->confirm();
-        }
-
-        if ($paymentIntent->status === PaymentIntent::STATUS_REQUIRES_ACTION) {
-            $transaction->status = Transaction::STATUS_GATEWAY_PENDING;
+            $transaction->gw_id = $paymentIntent->id;
             $transaction->save();
-
-            throw new LogicException('The payment requires additional action to succeed.');
-        }
-
-        if ($paymentIntent->status !== PaymentIntent::STATUS_SUCCEEDED) {
+        } catch (Exception $e) {
             $transaction->status = Transaction::STATUS_REFUSED;
             $transaction->save();
 
-            throw new LogicException('The payment capture attempt was not successful.');
+            throw new LogicException($e->getMessage());
         }
 
         if ($source === 'renewal') {
@@ -200,40 +214,24 @@ class StripeHostedCheckout extends Gateway
         return [$transaction];
     }
 
-    /**
-     * @throws Exception
-     */
     public function refund(Transaction $transaction, mixed $amount = null, ?string $reason = null): mixed
     {
-        $settings = json_decode($this->settings ?? '', true);
-
-        $parent = new Gateway\Stripe;
-        $parent->settings = json_encode([
-            'secret_key' => data_get($settings, 'secret_key'),
-            'publishable_key' => data_get($settings, 'publishable_key'),
-        ]);
-
-        return $parent->refund($transaction, $amount, $reason);
+        return $this->parentGateway()->refund($transaction, $amount, $reason);
     }
 
     public static function refundReasons(): array
     {
-        $parent = new Gateway\Stripe;
-
-        return $parent::refundReasons();
+        return Gateway\Stripe::refundReasons();
     }
 
     public function settings(Form $form): void
     {
-        $task = new generateRenewalInvoices;
-        $task->execute();
-
         $settings = json_decode($this->settings ?? '', true);
 
         $form->addHeader('stripe_keys');
         $form->addMessage('stripe_keys_blurb');
-        $form->add(new Text('stripehostedcheckout_secret_key', data_get($settings, 'secret_key'), true));
         $form->add(new Text('stripehostedcheckout_publishable_key', data_get($settings, 'publishable_key'), true));
+        $form->add(new Text('stripehostedcheckout_secret_key', data_get($settings, 'secret_key'), true));
 
         $form->addHeader('stripe_webhook');
         $form->addMessage('stripe_webhook_blurb');
@@ -245,13 +243,11 @@ class StripeHostedCheckout extends Gateway
 
     public function testSettings(array $settings = []): array
     {
-        $parent = new Gateway\Stripe;
-        $parent->settings = json_encode([
-            'secret_key' => data_get($settings, 'secret_key'),
-            'publishable_key' => data_get($settings, 'publishable_key'),
-        ]);
+        if (\IPS\IN_DEV) {
+            return $settings;
+        }
 
-        $parent->testSettings($settings);
+        $this->parentGateway($settings)->testSettings($settings);
 
         return $settings;
     }
@@ -272,12 +268,10 @@ class StripeHostedCheckout extends Gateway
         }
 
         $paymentMethods = Collection::wrap($customer->paymentMethods()?->data)->mapWithKeys(function (PaymentMethod $paymentMethod) use ($customer) {
-            $label = Str::of(sprintf('%s **** **** **** %s - Exp: %s', Str::ucfirst($paymentMethod->card->brand), $paymentMethod->card->last4, $paymentMethod->card->exp_month.'/'.$paymentMethod->card->exp_year))
-                ->when($paymentMethod->id === $customer->payment_method_id, function ($str) {
-                    return $str->append(' - Default');
-                });
-
-            return [$paymentMethod->id => $label];
+            return $this->mapPaymentMethod(
+                paymentMethod: $paymentMethod,
+                isDefault: $paymentMethod->id === $customer->payment_method_id
+            );
         })->toArray();
 
         if (blank($paymentMethods)) {
@@ -297,6 +291,24 @@ class StripeHostedCheckout extends Gateway
         ];
     }
 
+    public function gatewayUrl(Transaction $transaction): ?Url
+    {
+        if (blank($transaction->gw_id)) {
+            return null;
+        }
+
+        if (\IPS\IN_DEV) {
+            return Url::external("https://dashboard.stripe.com/test/payments/$transaction->gw_id");
+        }
+
+        return Url::external("https://dashboard.stripe.com/payments/$transaction->gw_id");
+    }
+
+    public function disputeData(Transaction $transaction, string|array $ref): string
+    {
+        return '';
+    }
+
     public function canAdminCharge(Customer $customer): bool
     {
         return true;
@@ -305,5 +317,28 @@ class StripeHostedCheckout extends Gateway
     public function canStoreCards(bool $adminCreatableOnly = false): bool
     {
         return false;
+    }
+
+    private function mapPaymentMethod(PaymentMethod $paymentMethod, bool $isDefault = false): array
+    {
+        $label = Str::of('')
+            ->when(filled($paymentMethod->card), fn ($str) => $str->append(sprintf('%s: **** **** **** %s - Exp: %s', Str::ucfirst($paymentMethod->card->brand), $paymentMethod->card->last4, $paymentMethod->card->exp_month.'/'.$paymentMethod->card->exp_year)))
+            ->when(filled($paymentMethod->link), fn ($str) => $str->append(sprintf('Link: %s', $paymentMethod->link->email)))
+            ->when($isDefault, fn ($str) => $str->append(' - Default'));
+
+        return [$paymentMethod->id => $label];
+    }
+
+    private function parentGateway(?array $settings = null): Gateway\Stripe
+    {
+        $settings ??= json_decode($this->settings ?? '', true);
+
+        $parent = new Gateway\Stripe;
+        $parent->settings = json_encode([
+            'secret_key' => data_get($settings, 'secret_key'),
+            'publishable_key' => data_get($settings, 'publishable_key'),
+        ]);
+
+        return $parent;
     }
 }

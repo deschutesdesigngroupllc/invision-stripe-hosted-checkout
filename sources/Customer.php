@@ -53,6 +53,10 @@ class Customer extends Model
      */
     public function asStripeCustomer(): ?StripeCustomer
     {
+        if (blank($this->stripe_id)) {
+            return null;
+        }
+
         return Stripe::factory()->customers->retrieve(
             id: $this->stripe_id,
         );
