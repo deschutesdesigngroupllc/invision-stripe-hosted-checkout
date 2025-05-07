@@ -1,0 +1,22 @@
+{
+    "normal": {
+        "added": [
+            "__app_stripe",
+            "gateway__StripeHostedCheckout",
+            "stripehostedcheckout_secret_key",
+            "stripehostedcheckout_publishable_key",
+            "stripehostedcheckout_webhook_secret",
+            "stripehostedcheckout_billing_portal",
+            "stripehostedcheckout_payment_method",
+            "stripehostedcheckout_no_payment_methods_form",
+            "stripehostedcheckout_no_payment_methods"
+        ],
+        "edited": [],
+        "removed": []
+    },
+    "js": {
+        "added": [],
+        "edited": [],
+        "removed": []
+    }
+}
