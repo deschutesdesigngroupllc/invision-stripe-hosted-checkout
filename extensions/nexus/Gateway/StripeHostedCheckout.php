@@ -168,17 +168,35 @@ class StripeHostedCheckout extends Gateway
                 'customer' => $customer->stripe_id,
                 'metadata' => $metadata,
                 'confirm' => true,
-                'automatic_payment_methods' => [
-                    'allow_redirects' => 'never',
-                    'enabled' => true,
-                ],
+                'off_session' => true,
             ]);
 
             $transaction->gw_id = $paymentIntent->id;
             $transaction->save();
+
+            $transaction->member->log('transaction', [
+                'type' => 'paid',
+                'status' => Transaction::STATUS_PAID,
+                'id' => $transaction->id,
+                'invoice_id' => $transaction->invoice->id,
+                'invoice_title' => $transaction->invoice->title,
+                'automatic' => $source === 'renewal',
+            ], false);
         } catch (Exception $e) {
             $transaction->status = Transaction::STATUS_REFUSED;
+            $extra = $transaction->extra;
+            $extra['history'][] = ['s' => Transaction::STATUS_REFUSED, 'noteRaw' => $e->getMessage()];
+            $transaction->extra = $extra;
             $transaction->save();
+
+            $transaction->member->log('transaction', [
+                'type' => 'paid',
+                'status' => Transaction::STATUS_REFUSED,
+                'id' => $transaction->id,
+                'invoice_id' => $transaction->invoice->id,
+                'invoice_title' => $transaction->invoice->title,
+                'automatic' => $source === 'renewal',
+            ], false);
 
             throw new LogicException($e->getMessage());
         }
@@ -198,7 +216,7 @@ class StripeHostedCheckout extends Gateway
         $customer = StripeCustomer::firstOrCreate($invoice->member);
 
         if (blank($customer)) {
-            throw new LogicException('Customer does not exist.');
+            return [];
         }
 
         $transaction = new Transaction;
@@ -209,7 +227,10 @@ class StripeHostedCheckout extends Gateway
         $transaction->currency = $invoice->amountToPay()->currency;
         $transaction->extra = ['automatic' => true];
 
-        $this->auth($transaction, [], null, [], 'renewal');
+        try {
+            $this->auth($transaction, [], null, [], 'renewal');
+        } catch (Exception $e) {
+        }
 
         return [$transaction];
     }
@@ -321,9 +342,28 @@ class StripeHostedCheckout extends Gateway
 
     private function mapPaymentMethod(PaymentMethod $paymentMethod, bool $isDefault = false): array
     {
-        $label = Str::of('')
-            ->when(filled($paymentMethod->card), fn ($str) => $str->append(sprintf('%s: **** **** **** %s - Exp: %s', Str::ucfirst($paymentMethod->card->brand), $paymentMethod->card->last4, $paymentMethod->card->exp_month.'/'.$paymentMethod->card->exp_year)))
-            ->when(filled($paymentMethod->link), fn ($str) => $str->append(sprintf('Link: %s', $paymentMethod->link->email)))
+        $label = Str::of(match ($paymentMethod->type) {
+            'blik' => 'BLIK',
+            'cashapp' => 'Cash App',
+            'eps' => 'EPS',
+            'fpx' => 'FPX',
+            'grabpay' => 'GrabPay',
+            'ideal' => 'iDEAL',
+            'mobilepay' => 'MobilePay',
+            'oxxo' => 'OXXO',
+            'payco' => 'PAYCO',
+            'paynow' => 'Pay Now',
+            'paypal' => 'PayPal',
+            'promptpay' => 'PromptPay',
+            'twint' => 'TWINT',
+            'us_bank_account' => 'ACH Direct Deposit',
+            'wechat_pay' => 'WeChat Pay',
+            default => $paymentMethod->type,
+        })
+            ->replace('_', ' ')
+            ->title()
+            ->when(filled($paymentMethod->card), fn ($str) => $str->append(sprintf(': %s: **** **** **** %s - Exp: %s', Str::ucfirst($paymentMethod->card->brand), $paymentMethod->card->last4, $paymentMethod->card->exp_month.'/'.$paymentMethod->card->exp_year)))
+            ->when(filled($paymentMethod->billing_details), fn ($str) => $str->append(sprintf(': %s', $paymentMethod->billing_details->email)))
             ->when($isDefault, fn ($str) => $str->append(' - Default'));
 
         return [$paymentMethod->id => $label];

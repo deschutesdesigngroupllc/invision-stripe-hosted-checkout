@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <language>
- <app key="stripe" version="10008">
+ <app key="stripe" version="10011">
   <word key="__app_stripe" js="0">Stripe Hosted Checkout</word>
   <word key="gateway__StripeHostedCheckout" js="0">Stripe Hosted Checkout</word>
   <word key="stripehostedcheckout_secret_key" js="0">Secret Key</word>
