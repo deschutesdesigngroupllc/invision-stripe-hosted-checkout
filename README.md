@@ -48,4 +48,4 @@ For support and other questions, visit [https://deschutesdesigngroup.com](https:
 
 ## License
 
-This is proprietary software. Copyright (c) Deschutes Design Group LLC. All rights reserved. The source code is published for reference only; you may not copy, modify, redistribute, or resell it without written permission. See [LICENSE.md](LICENSE.md).
+This is source-available software, free to use. You may install and run it on your own sites and contribute improvements back through issues and pull requests. You may not copy, redistribute, resell, or use any part of it in other works without written permission from Deschutes Design Group LLC. See [LICENSE.md](LICENSE.md) for the full terms.
